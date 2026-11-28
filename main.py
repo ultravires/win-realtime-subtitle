@@ -24,6 +24,45 @@ from utils.helpers import load_config, setup_logging
 # 仍未完成优雅关闭，看门狗直接强制退出，保证进程绝不永久卡死
 SHUTDOWN_FORCE_EXIT_SEC = 20.0
 
+# 单实例互斥（Windows 命名互斥体）：重复启动会出现两个字幕浮窗叠在同一位置、
+# 两套管线各自转写同一段系统回环音频——表现为"字幕重复且重合"，且 GPU 显存
+# 与转写/翻译算力全部翻倍（曾实测双实例各拉起一个 5GB 的 llama-server）。
+# 互斥体随进程退出/崩溃自动释放，无残留锁文件问题；确需多开用 --allow-multiple
+INSTANCE_MUTEX_NAME = "Local\\RealtimeSubtitleSingleInstance"
+_instance_mutex_handle = None  # 进程生命周期内持有引用，避免句柄被回收致锁提前失效
+
+
+def _acquire_instance_lock(allow_multiple: bool = False) -> bool:
+    """尝试获取单实例锁，返回是否允许本进程继续运行。
+
+    Windows 用命名互斥体：CreateMutexW 对已存在的同名对象返回句柄且
+    GetLastError=ERROR_ALREADY_EXISTS，据此判定已有实例（同一进程重复获取
+    同样会命中，测试可直接验证）。句柄创建失败（权限等极罕见情况）时放行，
+    宁可失去保护也不能锁死自己。非 Windows 平台（项目不支持）直接放行。
+    """
+    global _instance_mutex_handle
+    if allow_multiple:
+        logger.warning("--allow-multiple: 跳过单实例检查"
+                       "（多开实例会互相重叠字幕、抢占 GPU 与显存）")
+        return True
+    if sys.platform != 'win32':
+        return True
+    import ctypes
+    from ctypes import wintypes
+    ERROR_ALREADY_EXISTS = 183
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL,
+                                      wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, True, INSTANCE_MUTEX_NAME)
+    if not handle:
+        logger.warning("单实例互斥体创建失败，放行启动（失去重复启动保护）")
+        return True
+    if ctypes.GetLastError() == ERROR_ALREADY_EXISTS:
+        return False
+    _instance_mutex_handle = handle
+    return True
+
 
 class RealtimeSubtitleSystem:
     """实时字幕系统主类 - 优化版本"""
@@ -665,12 +704,25 @@ def main():
     parser.add_argument("--audio-target", help="覆盖 audio.target_process（application 模式的进程名/PID）")
     parser.add_argument("--no-translate", action="store_true",
                         help="不加载翻译模型，仅显示识别原文（启动更快、省显存；优先于配置文件）")
+    parser.add_argument("--allow-multiple", action="store_true",
+                        help="允许多实例同时运行（一般不要用：多开会导致字幕重复重叠、GPU 显存翻倍）")
     args = parser.parse_args()
 
     try:
         if args.list_sources:
             _print_audio_sources()
             return
+
+        # 单实例检查放在最前（模型加载动辄数分钟，重复启动必须秒退并给出原因）
+        if not _acquire_instance_lock(allow_multiple=args.allow_multiple):
+            print("=" * 60)
+            print("检测到另一个实时字幕实例正在运行。")
+            print("重复启动会出现两个字幕浮窗重叠、同一段声音被转写两遍")
+            print("（表现为字幕重复且重合），请先退出已运行的实例")
+            print("（回车 / Ctrl+C / 浮窗右键退出）。")
+            print("确需多开请加参数 --allow-multiple。")
+            print("=" * 60)
+            sys.exit(2)
 
         overrides = {
             'source': args.audio_source,

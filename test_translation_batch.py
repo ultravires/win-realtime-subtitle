@@ -114,6 +114,57 @@ def test_translate_batch_empty_filtered():
     print("[通过] 空文本批次被跳过")
 
 
+def test_translate_batch_lost_after_committed_skips_fallback():
+    """流式已上屏部分句子但后续投递失败：跳过整批兜底，不重复显示已上屏句子"""
+    tr = _make_translator()
+
+    def fake_translate(text, langs, max_new_tokens=None, **k):
+        emitter = k.get('display_emitter')
+        if emitter is not None:
+            emitter.current_lang = 'en'
+            emitter.on_sentence('第一句译文，')  # put 成功 → committed=1
+            emitter.on_sentence('第二句译文。')  # 队列满 → lost=True
+        return {lang: f'T({text})' for lang in langs}
+
+    tr.translate_text = fake_translate
+    out_q = queue.Queue(maxsize=1)  # 容量 1：首句 put 成功填满，次句必失败
+    batch = [
+        {'text': '第一句，', 'seg': True, 'first_timestamp': 1.0},
+        {'text': '第二句。', 'seg': True, 'first_timestamp': 2.0},
+    ]
+    tr._translate_batch(batch, out_q)
+    events = []
+    try:
+        while True:
+            events.append(out_q.get_nowait())
+    except queue.Empty:
+        pass
+    # 只有先成功上屏的首句事件；携带全量译文的整批兜底不得出现（否则重复）
+    assert len(events) == 1, f"应只有已上屏的首句事件，实际 {len(events)} 条"
+    assert events[0]['type'] == 'seg_translation'
+    assert events[0]['translations']['en'].endswith('第一句译文，')
+    print("[通过] 流式部分失败时跳过整批兜底（避免译文重复）")
+
+
+def test_translate_batch_lost_before_commit_falls_back():
+    """流式一句都没上屏就失败：整批兜底仍然产出，译文不丢"""
+    tr = _make_translator()
+
+    def fake_translate(text, langs, max_new_tokens=None, **k):
+        emitter = k.get('display_emitter')
+        if emitter is not None:
+            emitter.lost = True  # 模拟句子投递全部失败（committed=0）
+        return {lang: f'T({text})' for lang in langs}
+
+    tr.translate_text = fake_translate
+    out_q = queue.Queue()
+    tr._translate_batch([{'text': '你好。', 'seg': True, 'first_timestamp': 1.0}], out_q)
+    result = out_q.get_nowait()
+    assert result['type'] == 'seg_translation'
+    assert result['translations']['en'] == 'T(你好。)'
+    print("[通过] 全部投递失败时整批兜底保住译文")
+
+
 if __name__ == "__main__":
     test_collect_batch_no_backlog()
     test_collect_batch_drains_backlog()
@@ -121,5 +172,7 @@ if __name__ == "__main__":
     test_translate_batch_seg_mode()
     test_translate_batch_merged_mode()
     test_translate_batch_empty_filtered()
+    test_translate_batch_lost_after_committed_skips_fallback()
+    test_translate_batch_lost_before_commit_falls_back()
     print("\n全部翻译批量合并测试通过 ✓")
     sys.exit(0)

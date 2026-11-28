@@ -549,6 +549,14 @@ class TencentTranslator:
                         f"{merged_text[:40]}{'…' if len(merged_text) > 40 else ''}")
             return
 
+        if emitter is not None and emitter.committed and emitter.lost:
+            # 部分句子已上屏、后续句子投递失败：整批兜底携带全量译文，会把已
+            # 上屏的句子再显示一遍（译文重复）。实时字幕宁可丢一句也不重复，
+            # 跳过兜底（与转写端"保新弃旧"同一取舍）
+            logger.warning(f"流式上屏部分失败（已上屏 {emitter.committed} 句，"
+                           "后续投递丢队），跳过整批兜底避免译文重复")
+            return
+
         if seg_mode:
             translation_result = {
                 'type': 'seg_translation',
