@@ -64,11 +64,23 @@ vad:
 # 翻译模型配置
 translation:
   enabled: true  # false = 不加载翻译模型，仅显示识别原文（省显存、启动更快；CLI --no-translate 可临时覆盖）
-  model_name: "tencent/HY-MT1.5-7B"
-  quantization: "none"  # 注意：HY-MT 为 trust_remote_code 自定义模型，bnb 4bit/8bit 会被静默忽略（实测仍 fp16 ~14.8GB）；显存不足时只能换更小的翻译模型
-  device_map: "auto"    # auto/cuda/cpu
+  # 翻译后端：llama-cpp = GGUF 量化模型（llama-server 子进程，Q4_K_M 约 0.1s/句、
+  #   显存 ~4.6GB，译文与 fp16 一致）；transformers = HF fp16（约 1.9s/句、~14.8GB，
+  #   回退路径。llama-cpp 启动失败或缺配置时自动回退到它）
+  backend: "llama-cpp"
+  # llama-cpp 后端参数（backend: transformers 时忽略）
+  llama_cpp:
+    server: "E:/Workspaces/llamacpp-work/llama-bin/llama-server.exe"  # llama.cpp 官方 CUDA 构建（≥CUDA 12.8 才支持 50 系显卡）
+    model: "models/HY-MT1.5-7B-Q4_K_M.gguf"  # 由 HF safetensors 经 convert_hf_to_gguf.py + Q4_K_M 量化生成
+    host: "127.0.0.1"
+    port: 8123     # 端口已被占用且健康时直接复用现有服务，不会二次拉起
+    ctx_size: 8192
+    ngl: 99        # 全部层上 GPU
+  model_name: "tencent/HY-MT1.5-7B"  # transformers 后端用
+  quantization: "none"  # transformers 后端用（HY-MT bnb 量化静默失效，实测仍 fp16）
+  device_map: "auto"    # transformers 后端用
   max_new_tokens: 100   # 最大生成token数
-  temperature: 0.1      # 采样温度
+  temperature: 0.1      # 采样温度（llama-cpp 后端固定贪心 temperature=0）
   # 批量合并翻译：说话快于翻译时队列积压、译文越落越后；开启后把积压小句
   # 合并成一批一次生成（无积压时不等待、零额外延迟）
   batch_max_items: 6          # 单批最多合并的小句数（输出上限随之放大）

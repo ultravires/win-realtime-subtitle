@@ -2,6 +2,9 @@ import torch
 import threading
 import queue
 import time
+import json
+import subprocess
+import urllib.request
 from typing import Dict, List, Optional
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from loguru import logger
@@ -13,50 +16,30 @@ SENTENCE_END_CHARS = '。！？!?；;\n'
 PARTIAL_MIN_INTERVAL_SEC = 0.1
 
 
-class _SentenceStreamer:
-    """generate 逐 token 增量解码：句子完成即回调提交，部分文本节流回调。
+class _SentenceCommitter:
+    """文本增量 → 句子提交与部分文本节流的共享逻辑。
 
-    HF generate() 在解码循环内每步调用 put(新 token)，结束时调用 end()。
-    每步全量重解码并与上次结果差分（token 级增量解码在多字节合并时可能回改
-    先前字符），缓冲区出现句末符号即提交该句；end() 提交剩余未完成文本兜底
-    （无句末符号的输出整段一次提交，语义退化为整批一次事件）。回调异常一律
-    吞掉并告警——流式上屏失败绝不能影响翻译主流程。
+    缓冲区出现句末符号即提交该句；end() 提交剩余未完成文本兜底（无句末
+    符号的输出整段一次提交，语义退化为整批一次事件）。回调异常一律吞掉
+    并告警——流式上屏失败绝不能影响翻译主流程。
+    token 版（transformers generate）与文本版（llama.cpp SSE）共用。
     """
 
-    def __init__(self, tokenizer, on_partial, on_sentence,
-                 partial_interval: float = PARTIAL_MIN_INTERVAL_SEC,
-                 prompt_len: int = 0):
-        self._tokenizer = tokenizer
+    def __init__(self, on_partial, on_sentence,
+                 partial_interval: float = PARTIAL_MIN_INTERVAL_SEC):
         self._on_partial = on_partial
         self._on_sentence = on_sentence
         self._partial_interval = partial_interval
-        self._prompt_len = int(prompt_len)
-        self._prompt_checked = False
-        self._ids: List[int] = []
-        self._last_text = ""
         self._buffer = ""  # 尚未提交（未遇句末符号）的文本
         self._last_partial_ts = 0.0
 
-    def put(self, value) -> None:
-        try:
-            row = value[0] if value.ndim > 1 else value
-            if not self._prompt_checked:
-                # HF generate() 的首次 put 携带完整输入 prompt（transformers 5.x
-                # utils.py: streamer.put(input_ids)），按 token 数比对确认后跳过，
-                # 否则提示词会被逐句当译文提交（真机已复现）
-                self._prompt_checked = True
-                if self._prompt_len and len(row) == self._prompt_len:
-                    return
-            self._ids.extend(int(t) for t in row.tolist())
-            text = self._tokenizer.decode(self._ids, skip_special_tokens=True)
-            delta = (text[len(self._last_text):]
-                     if text.startswith(self._last_text) else text)
-            self._last_text = text
-            self._buffer += delta
-            self._commit_completed()
-            self._push_partial()
-        except Exception as e:
-            logger.warning(f"流式解码步骤失败（忽略）: {e}")
+    def put_text(self, delta: str) -> None:
+        """追加一段文本增量，随即可能有句子被提交/部分文本被推送"""
+        if not delta:
+            return
+        self._buffer += delta
+        self._commit_completed()
+        self._push_partial()
 
     def end(self) -> None:
         """生成结束：提交缓冲区剩余文本，清除部分显示"""
@@ -90,6 +73,42 @@ class _SentenceStreamer:
                 and now - self._last_partial_ts >= self._partial_interval):
             self._last_partial_ts = now
             self._on_partial(self._buffer.strip())
+
+
+class _SentenceStreamer(_SentenceCommitter):
+    """generate 逐 token 增量解码版：HF generate() 在解码循环内每步调用
+    put(新 token)，结束时调用 end()。每步全量重解码并与上次结果差分（token
+    级增量解码在多字节合并时可能回改先前字符），差分出的文本增量交给基类。
+    """
+
+    def __init__(self, tokenizer, on_partial, on_sentence,
+                 partial_interval: float = PARTIAL_MIN_INTERVAL_SEC,
+                 prompt_len: int = 0):
+        super().__init__(on_partial, on_sentence, partial_interval)
+        self._tokenizer = tokenizer
+        self._prompt_len = int(prompt_len)
+        self._prompt_checked = False
+        self._ids: List[int] = []
+        self._last_text = ""
+
+    def put(self, value) -> None:
+        try:
+            row = value[0] if value.ndim > 1 else value
+            if not self._prompt_checked:
+                # HF generate() 的首次 put 携带完整输入 prompt（transformers 5.x
+                # utils.py: streamer.put(input_ids)），按 token 数比对确认后跳过，
+                # 否则提示词会被逐句当译文提交（真机已复现）
+                self._prompt_checked = True
+                if self._prompt_len and len(row) == self._prompt_len:
+                    return
+            self._ids.extend(int(t) for t in row.tolist())
+            text = self._tokenizer.decode(self._ids, skip_special_tokens=True)
+            delta = (text[len(self._last_text):]
+                     if text.startswith(self._last_text) else text)
+            self._last_text = text
+            self.put_text(delta)
+        except Exception as e:
+            logger.warning(f"流式解码步骤失败（忽略）: {e}")
 
 
 class _TranslationEmitter:
@@ -143,6 +162,82 @@ class _TranslationEmitter:
             logger.warning("显示队列已满，流式句子投递失败")
 
 
+class _LlamaCppServer:
+    """llama-server 子进程管理：拉起 GGUF 量化翻译模型、等健康检查、停止。
+
+    复用语义：start() 前若配置端口已有健康服务（如用户手动起的），直接复用
+    且 stop() 不杀它（_owns_server=False）。GPU 显存占用约 4.6GB（Q4_K_M
+    7B + KV cache），对比 transformers fp16 ~14.8GB。
+    """
+
+    HEALTH_TIMEOUT_SEC = 120  # 冷启动加载 4.4GB 权重 + 显存分配可能要几十秒
+
+    def __init__(self, server_exe: str, model_path: str, host: str, port: int,
+                 ctx_size: int = 8192, ngl: int = 99, extra_args: List[str] = None):
+        self.server_exe = server_exe
+        self.model_path = model_path
+        self.host = host
+        self.port = port
+        self.ctx_size = ctx_size
+        self.ngl = ngl
+        self.extra_args = extra_args or []
+        self.process: Optional[subprocess.Popen] = None
+        self.owns_server = False
+
+    def health(self, timeout: float = 2.0) -> bool:
+        try:
+            with urllib.request.urlopen(
+                    f"http://{self.host}:{self.port}/health", timeout=timeout) as r:
+                return r.status == 200
+        except Exception:
+            return False
+
+    def start(self) -> None:
+        if self.health():
+            logger.info(f"llama-server 已在 {self.host}:{self.port} 运行，直接复用")
+            return
+        cmd = [self.server_exe,
+               '-m', self.model_path,
+               '--host', self.host, '--port', str(self.port),
+               '--ctx-size', str(self.ctx_size),
+               '-ngl', str(self.ngl),
+               '--jinja'] + self.extra_args
+        logger.info(f"启动 llama-server: {' '.join(cmd)}")
+        try:
+            # CREATE_NO_WINDOW：打包为 GUI 程序时不闪控制台窗口
+            self.process = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except Exception as e:
+            raise RuntimeError(f"启动 llama-server 失败（检查 llama_server 路径）: {e}")
+        self.owns_server = True
+        deadline = time.time() + self.HEALTH_TIMEOUT_SEC
+        while time.time() < deadline:
+            if self.health():
+                logger.info(f"llama-server 就绪 ({self.host}:{self.port})")
+                return
+            if self.process.poll() is not None:
+                raise RuntimeError(f"llama-server 进程退出（code={self.process.returncode}），"
+                                   f"检查模型路径/GPU 驱动")
+            time.sleep(0.5)
+        self.stop()
+        raise RuntimeError("llama-server 健康检查超时")
+
+    def stop(self) -> None:
+        if not self.owns_server or self.process is None:
+            return
+        try:
+            self.process.terminate()
+            self.process.wait(timeout=5)
+        except Exception:
+            try:
+                self.process.kill()
+            except Exception:
+                pass
+        self.process = None
+        logger.info("llama-server 已停止")
+
+
 class TencentTranslator:
     """腾讯HY-MT1.5翻译器"""
     
@@ -164,6 +259,17 @@ class TencentTranslator:
         self.batch_max_new_tokens = int(tcfg.get('batch_max_new_tokens', 512))
         # 流式译文上屏：句子生成完成即推送显示事件，不等整批生成结束
         self.streaming_display = bool(tcfg.get('streaming_display', True))
+        # 翻译后端：llama-cpp = GGUF 量化模型（llama-server 子进程，Q4_K_M 约
+        # 0.1s/句、显存 ~4.6GB）；transformers = HF fp16（约 1.9s/句、~14.8GB）
+        self.backend = str(tcfg.get('backend', 'transformers')).lower()
+        lcfg = tcfg.get('llama_cpp', {}) or {}
+        self.llama_server_exe = str(lcfg.get('server', ''))
+        self.llama_model = str(lcfg.get('model', ''))
+        self.llama_host = str(lcfg.get('host', '127.0.0.1'))
+        self.llama_port = int(lcfg.get('port', 8123))
+        self.llama_ctx_size = int(lcfg.get('ctx_size', 8192))
+        self.llama_ngl = int(lcfg.get('ngl', 99))
+        self.llama_server: Optional[_LlamaCppServer] = None
         
         # 语言映射表
         self.language_names = {
@@ -181,7 +287,9 @@ class TencentTranslator:
         }
     
     def load_model(self):
-        """加载翻译模型"""
+        """加载翻译模型（llama-cpp 后端拉起 llama-server；transformers 后端加载 HF 权重）"""
+        if self.backend == 'llama-cpp':
+            return self._load_llama_cpp()
         try:
             model_name = self.config['translation']['model_name']
             quantization = self.config['translation']['quantization']
@@ -286,14 +394,39 @@ class TencentTranslator:
             logger.error(f"transformers 加载自: {getattr(_tf, '__file__', '?')}")
             logger.error(f"完整 traceback:\n{traceback.format_exc()}")
             raise
+
+    def _load_llama_cpp(self):
+        """llama-cpp 后端：启动/复用 llama-server 并预热（幂等：已就绪则直接返回）"""
+        if self.llama_server is not None:
+            return  # 已加载（重复 load_model 调用，见 start_translation 的守卫说明）
+        if not self.llama_server_exe or not self.llama_model:
+            logger.warning("llama_cpp.server/model 未配置，回退 transformers 后端")
+            self.backend = 'transformers'
+            return self.load_model()
+        t0 = time.time()
+        self.llama_server = _LlamaCppServer(
+            self.llama_server_exe, self.llama_model, self.llama_host,
+            self.llama_port, self.llama_ctx_size, self.llama_ngl)
+        self.llama_server.start()
+        # 预热：首条字幕不应背上服务端首次编译/加载开销
+        try:
+            t1 = time.time()
+            self.translate_text("你好。", ['en'])
+            logger.info(f"翻译模型预热完成，耗时 {time.time() - t1:.1f}s")
+        except Exception as e:
+            logger.warning(f"翻译预热失败（不影响运行）: {e}")
+        logger.info(f"llama-cpp 翻译后端就绪（GGUF: {self.llama_model}），"
+                    f"耗时 {time.time() - t0:.1f}s")
     
     def start_translation(self, text_queue: queue.Queue, translation_queue: queue.Queue):
         """开始翻译服务"""
         if self.running:
             logger.warning("翻译服务已在运行")
             return
-            
-        if self.model is None:
+
+        # llama-cpp 后端 self.model 恒为 None，须按 llama_server 判断，否则二次
+        # load_model 会用复用实例（不持有进程）覆盖持有者，退出时进程成孤儿
+        if self.model is None and self.llama_server is None:
             self.load_model()
             
         self.running = True
@@ -310,6 +443,9 @@ class TencentTranslator:
         self.running = False
         if self.translate_thread:
             self.translate_thread.join(timeout=2)
+        if self.llama_server is not None:
+            self.llama_server.stop()  # 复用的外部实例不会被杀（owns_server=False）
+            self.llama_server = None
         logger.info("翻译服务已停止")
     
     def _translate_loop(self, text_queue: queue.Queue, translation_queue: queue.Queue):
@@ -443,8 +579,12 @@ class TencentTranslator:
             try:
                 if display_emitter is not None:
                     display_emitter.current_lang = lang
-                translated = self._translate_single(text, lang, max_new_tokens,
-                                                    display_emitter=display_emitter)
+                if self.backend == 'llama-cpp':
+                    translated = self._translate_single_llama(
+                        text, lang, max_new_tokens, display_emitter=display_emitter)
+                else:
+                    translated = self._translate_single(text, lang, max_new_tokens,
+                                                        display_emitter=display_emitter)
                 if translated:
                     translations[lang] = translated
             except Exception as e:
@@ -511,6 +651,60 @@ class TencentTranslator:
         except Exception as e:
             logger.error(f"单语种翻译失败 ({target_lang}): {e}")
             return ""
+
+    def _translate_single_llama(self, text: str, target_lang: str,
+                                max_new_tokens: int = None,
+                                display_emitter: '_TranslationEmitter' = None) -> str:
+        """llama-cpp 后端：OpenAI 兼容 HTTP 翻译（SSE 流式，句子完成即上屏）"""
+        try:
+            lang_name = self.language_names.get(target_lang, target_lang)
+            prompt_text = f"将下面的文本翻译成{lang_name}，不要额外解释。{text}"
+            payload = {
+                'messages': [{'role': 'user', 'content': prompt_text}],
+                'temperature': 0,
+                'max_tokens': int(max_new_tokens or self.max_new_tokens),
+                'stream': True,
+            }
+            streamer = None
+            if display_emitter is not None:
+                streamer = _SentenceCommitter(
+                    on_partial=display_emitter.on_partial,
+                    on_sentence=display_emitter.on_sentence,
+                    partial_interval=display_emitter.partial_interval)
+
+            body = json.dumps(payload).encode('utf-8')
+            url = f"http://{self.llama_host}:{self.llama_port}/v1/chat/completions"
+            req = urllib.request.Request(url, data=body,
+                                         headers={'Content-Type': 'application/json'})
+            parts: List[str] = []
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                for raw in resp:
+                    line = raw.decode('utf-8', errors='replace').strip()
+                    if not line.startswith('data:'):
+                        continue
+                    data = line[5:].strip()
+                    if data == '[DONE]':
+                        break
+                    try:
+                        chunk = json.loads(data)
+                        delta = chunk['choices'][0]['delta'].get('content') or ''
+                    except (KeyError, IndexError, json.JSONDecodeError):
+                        continue  # 心跳/usage 等非内容帧
+                    parts.append(delta)
+                    if streamer is not None:
+                        streamer.put_text(delta)
+            if streamer is not None:
+                streamer.end()
+
+            translated_text = ''.join(parts).strip()
+            if not translated_text:
+                logger.warning(f"({target_lang}) llama-cpp 生成结果为空，原文: {text[:30]}")
+                return ""
+            return self._post_process_translation(translated_text, target_lang)
+
+        except Exception as e:
+            logger.error(f"单语种翻译失败 ({target_lang}): {e}")
+            return ""
     
     def _post_process_translation(self, text: str, lang: str) -> str:
         """翻译结果后处理"""
@@ -536,6 +730,10 @@ class TencentTranslator:
     
     def translate_sync(self, text: str, target_lang: str = "en") -> str:
         """同步翻译方法（用于测试）"""
+        if self.backend == 'llama-cpp':
+            if self.llama_server is None:
+                self.load_model()
+            return self._translate_single_llama(text, target_lang)
         if self.model is None:
             self.load_model()
         return self._translate_single(text, target_lang)

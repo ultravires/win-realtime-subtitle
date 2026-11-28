@@ -250,6 +250,38 @@ def test_batch_prompt_put_skipped():
     print("[通过] prompt 首投被跳过，只提交生成译文")
 
 
+def test_text_committer_sentences():
+    """文本增量版提交器（llama.cpp SSE 路径）：句末符号切分与 end 兜底"""
+    from translation.translator import _SentenceCommitter
+    sentences = []
+    c = _SentenceCommitter(on_partial=lambda t: None, on_sentence=sentences.append)
+    c.put_text("今天的天气")
+    c.put_text("真好啊。")  # 句完成
+    c.put_text("下一句没有句末符号")
+    c.end()  # 兜底提交余文
+    assert sentences == ['今天的天气真好啊。', '下一句没有句末符号'], sentences
+    c.put_text("")  # 空 delta 不影响缓冲
+    c.put_text("又是新的一句。")  # end 后继续喂也不崩
+    print("[通过] 文本增量提交器句切分与兜底")
+
+
+def test_backend_config_plumbing():
+    """llama-cpp 后端配置读取：backend/llama_cpp 节生效，默认 transformers"""
+    from translation.translator import TencentTranslator
+    base = {'device_map': 'cpu', 'target_languages': ['zh'],
+            'max_new_tokens': 100, 'batch_max_items': 4, 'batch_max_new_tokens': 512}
+    tr = TencentTranslator({'translation': dict(base)})
+    assert tr.backend == 'transformers' and tr.llama_server is None
+    tr2 = TencentTranslator({'translation': {**base, 'backend': 'llama-cpp',
+                                             'llama_cpp': {'server': 'srv.exe',
+                                                           'model': 'm.gguf',
+                                                           'port': 9999, 'ngl': 50}}})
+    assert tr2.backend == 'llama-cpp'
+    assert tr2.llama_server_exe == 'srv.exe' and tr2.llama_model == 'm.gguf'
+    assert tr2.llama_port == 9999 and tr2.llama_ngl == 50
+    print("[通过] 后端配置读取正确")
+
+
 # ------------------------------------------------------------------ 浮窗渲染
 
 def test_subtitle_window_partial_translation():
@@ -300,6 +332,8 @@ if __name__ == "__main__":
     test_batch_no_punct_fallback()
     test_batch_merged_mode_untouched()
     test_batch_prompt_put_skipped()
+    test_text_committer_sentences()
+    test_backend_config_plumbing()
     test_subtitle_window_partial_translation()
     print("\n全部流式译文上屏测试通过 ✓")
     sys.exit(0)
