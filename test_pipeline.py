@@ -133,7 +133,9 @@ def run_full_pipeline(config: dict):
     translation_queue = queue.Queue(maxsize=20)
 
     transcriber = StreamingTranscriber(config)
-    transcriber.start_transcription(audio_queue, text_queue)
+    # display_queue 与 main.py 生产接线一致：原文直通 + 流式译文走 seg 事件
+    transcriber.start_transcription(audio_queue, text_queue,
+                                    display_queue=translation_queue)
 
     translator = TencentTranslator(config)
     translator.load_model()
@@ -175,10 +177,14 @@ def run_full_pipeline(config: dict):
         if i == n_speech_chunks - 1:
             SPEECH_END['t'] = time.time()
 
-    # 等翻译产出（最长 90s）
+    # 等翻译产出（最长 90s）：只统计译文事件，原文直通/部分文本事件不算
+    def n_translations() -> int:
+        return sum(1 for r, _ in results
+                   if r.get('type') == 'seg_translation' or 'type' not in r)
+
     print(f"[pipeline] 语音播完，等待译文...")
     deadline = time.time() + 90
-    while time.time() < deadline and len(results) < 2:
+    while time.time() < deadline and n_translations() < 2:
         time.sleep(0.5)
 
     collect.running = False
@@ -187,11 +193,19 @@ def run_full_pipeline(config: dict):
 
     print("=" * 60)
     if results:
+        last_original = ''
         for r, arrived in results:
+            etype = r.get('type')
+            if etype == 'seg_original':
+                last_original = str(r.get('text') or '')
+                print(f"[原文直通] {last_original}（sentence_end={r.get('sentence_end')}）")
+                continue
+            if etype in ('seg_translation_partial', 'seg_partial'):
+                continue  # 部分文本事件（译文流式/原文 ghost）不进延迟统计
             lat_end = (arrived - SPEECH_END['t']) * 1000 if SPEECH_END['t'] else 0
             first_ts = r.get('first_timestamp')
             lat_full = (arrived - first_ts) * 1000 if first_ts else 0
-            print(f"[译文] 原文: {r['original']}")
+            print(f"[译文] 原文: {r.get('original') or last_original}")
             print(f"       译作: {r['translations']}")
             print(f"       延迟: 语音结束→译文 {lat_end:.0f}ms | 句首→译文 {lat_full:.0f}ms")
     else:

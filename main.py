@@ -328,6 +328,9 @@ class RealtimeSubtitleSystem:
                         if etype == 'seg_partial':
                             # 未稳定的部分结果（ghost text）：控制台不打印（避免刷屏）
                             continue
+                        elif etype == 'seg_translation_partial':
+                            # 流式部分译文：控制台不打印（避免刷屏）
+                            continue
                         elif etype == 'seg_original':
                             # 分段原文直通事件：立即显示（不等翻译）
                             line = str(result.get('text') or '')

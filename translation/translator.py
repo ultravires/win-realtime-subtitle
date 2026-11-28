@@ -6,6 +6,143 @@ from typing import Dict, List, Optional
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from loguru import logger
 
+# 句末符号：流式译文按句提交的边界（\n 兼容批量输入按行合并后的输出分隔）
+SENTENCE_END_CHARS = '。！？!?；;\n'
+
+# 流式部分文本的最小推送间隔（秒）：生成逐 token 推进，不节流会刷爆显示队列
+PARTIAL_MIN_INTERVAL_SEC = 0.1
+
+
+class _SentenceStreamer:
+    """generate 逐 token 增量解码：句子完成即回调提交，部分文本节流回调。
+
+    HF generate() 在解码循环内每步调用 put(新 token)，结束时调用 end()。
+    每步全量重解码并与上次结果差分（token 级增量解码在多字节合并时可能回改
+    先前字符），缓冲区出现句末符号即提交该句；end() 提交剩余未完成文本兜底
+    （无句末符号的输出整段一次提交，语义退化为整批一次事件）。回调异常一律
+    吞掉并告警——流式上屏失败绝不能影响翻译主流程。
+    """
+
+    def __init__(self, tokenizer, on_partial, on_sentence,
+                 partial_interval: float = PARTIAL_MIN_INTERVAL_SEC,
+                 prompt_len: int = 0):
+        self._tokenizer = tokenizer
+        self._on_partial = on_partial
+        self._on_sentence = on_sentence
+        self._partial_interval = partial_interval
+        self._prompt_len = int(prompt_len)
+        self._prompt_checked = False
+        self._ids: List[int] = []
+        self._last_text = ""
+        self._buffer = ""  # 尚未提交（未遇句末符号）的文本
+        self._last_partial_ts = 0.0
+
+    def put(self, value) -> None:
+        try:
+            row = value[0] if value.ndim > 1 else value
+            if not self._prompt_checked:
+                # HF generate() 的首次 put 携带完整输入 prompt（transformers 5.x
+                # utils.py: streamer.put(input_ids)），按 token 数比对确认后跳过，
+                # 否则提示词会被逐句当译文提交（真机已复现）
+                self._prompt_checked = True
+                if self._prompt_len and len(row) == self._prompt_len:
+                    return
+            self._ids.extend(int(t) for t in row.tolist())
+            text = self._tokenizer.decode(self._ids, skip_special_tokens=True)
+            delta = (text[len(self._last_text):]
+                     if text.startswith(self._last_text) else text)
+            self._last_text = text
+            self._buffer += delta
+            self._commit_completed()
+            self._push_partial()
+        except Exception as e:
+            logger.warning(f"流式解码步骤失败（忽略）: {e}")
+
+    def end(self) -> None:
+        """生成结束：提交缓冲区剩余文本，清除部分显示"""
+        try:
+            rest = self._buffer.strip()
+            self._buffer = ""
+            if rest:
+                self._on_sentence(rest)
+            self._on_partial("")
+        except Exception as e:
+            logger.warning(f"流式解码收尾失败（忽略）: {e}")
+
+    def _commit_completed(self) -> None:
+        """提交缓冲区内所有已完成的句子（按最早出现的句末符号切分）"""
+        while True:
+            idx = -1
+            for ch in SENTENCE_END_CHARS:
+                pos = self._buffer.find(ch)
+                if pos >= 0 and (idx < 0 or pos < idx):
+                    idx = pos
+            if idx < 0:
+                break
+            sentence = self._buffer[:idx + 1].strip()
+            self._buffer = self._buffer[idx + 1:]
+            if sentence:
+                self._on_sentence(sentence)
+
+    def _push_partial(self) -> None:
+        now = time.time()
+        if (self._buffer.strip()
+                and now - self._last_partial_ts >= self._partial_interval):
+            self._last_partial_ts = now
+            self._on_partial(self._buffer.strip())
+
+
+class _TranslationEmitter:
+    """流式译文事件发射器（仅 seg 分段模式使用，挂到 translation_queue 上）。
+
+    - on_partial：句内部分文本 → seg_translation_partial（灰色先行显示）。
+      put_nowait 不阻塞生成线程，队列满直接丢弃——部分文本只是体验优化
+    - on_sentence：句子完成 → seg_translation，与既有追加语义一致；put 带
+      超时，失败置 lost 供调用方整批兜底（事件绝不能丢）
+    current_lang 由 translate_text 循环切换（每个目标语言一次 generate）。
+    """
+
+    def __init__(self, display_queue: queue.Queue, post_process=None,
+                 first_timestamp=None,
+                 partial_interval: float = PARTIAL_MIN_INTERVAL_SEC):
+        self.queue = display_queue
+        self.post_process = post_process or (lambda text, lang: text)
+        self.first_timestamp = first_timestamp
+        self.partial_interval = partial_interval
+        self.current_lang = None
+        self.committed = 0   # 已逐句上屏的句子数
+        self.lost = False    # 句子事件投递失败（调用方需整批兜底）
+
+    def on_partial(self, text: str) -> None:
+        if not self.current_lang or not text:
+            return
+        event = {'type': 'seg_translation_partial',
+                 'translations': {self.current_lang: text},
+                 'timestamp': time.time()}
+        try:
+            self.queue.put_nowait(event)
+        except queue.Full:
+            pass  # 部分文本可丢
+
+    def on_sentence(self, text: str) -> None:
+        if not self.current_lang or not text:
+            return
+        text = self.post_process(text, self.current_lang)
+        if not text:
+            return
+        event = {'type': 'seg_translation',
+                 'translations': {self.current_lang: text},
+                 'timestamp': time.time()}
+        if self.first_timestamp is not None:
+            event['first_timestamp'] = self.first_timestamp
+        try:
+            self.queue.put(event, timeout=0.1)
+            self.committed += 1
+        except queue.Full:
+            self.lost = True
+            logger.warning("显示队列已满，流式句子投递失败")
+
+
 class TencentTranslator:
     """腾讯HY-MT1.5翻译器"""
     
@@ -25,6 +162,8 @@ class TencentTranslator:
         self.max_new_tokens = int(tcfg.get('max_new_tokens', 100))
         self.batch_max_items = int(tcfg.get('batch_max_items', 6))
         self.batch_max_new_tokens = int(tcfg.get('batch_max_new_tokens', 512))
+        # 流式译文上屏：句子生成完成即推送显示事件，不等整批生成结束
+        self.streaming_display = bool(tcfg.get('streaming_display', True))
         
         # 语言映射表
         self.language_names = {
@@ -242,8 +381,28 @@ class TencentTranslator:
         # 输出上限随批内条数放大（每条约需 max_new_tokens 的生成预算），
         # 封顶 batch_max_new_tokens 防止单批生成过长拖慢整体节奏
         max_new = min(self.max_new_tokens * len(texts), self.batch_max_new_tokens)
-        translations = self.translate_text(merged_text, self.target_languages,
-                                           max_new_tokens=max_new)
+
+        # 流式译文上屏：句子生成完成立即推送 seg_translation 事件（感知延迟
+        # 从整批生成结束提前到首句完成时刻）；失败（lost）时下方整批兜底
+        emitter = None
+        if seg_mode and self.streaming_display:
+            emitter = _TranslationEmitter(
+                translation_queue,
+                post_process=self._post_process_translation,
+                first_timestamp=min(first_tss) if first_tss else None)
+
+        if emitter is not None:
+            translations = self.translate_text(merged_text, self.target_languages,
+                                               max_new_tokens=max_new,
+                                               display_emitter=emitter)
+        else:
+            translations = self.translate_text(merged_text, self.target_languages,
+                                               max_new_tokens=max_new)
+
+        if emitter is not None and emitter.committed and not emitter.lost:
+            logger.info(f"翻译流式上屏 ({len(texts)} 条合并 {emitter.committed} 句): "
+                        f"{merged_text[:40]}{'…' if len(merged_text) > 40 else ''}")
+            return
 
         if seg_mode:
             translation_result = {
@@ -272,13 +431,20 @@ class TencentTranslator:
             logger.warning("翻译队列已满，丢弃结果")
 
     def translate_text(self, text: str, target_languages: List[str],
-                       max_new_tokens: int = None) -> Dict[str, str]:
-        """翻译文本到多种语言（max_new_tokens 为空时用配置默认值）"""
+                       max_new_tokens: int = None,
+                       display_emitter: '_TranslationEmitter' = None) -> Dict[str, str]:
+        """翻译文本到多种语言（max_new_tokens 为空时用配置默认值）。
+
+        display_emitter：流式上屏发射器（seg 分段模式传入）；为空时只返回
+        完整译文，不发中间事件。"""
         translations = {}
 
         for lang in target_languages:
             try:
-                translated = self._translate_single(text, lang, max_new_tokens)
+                if display_emitter is not None:
+                    display_emitter.current_lang = lang
+                translated = self._translate_single(text, lang, max_new_tokens,
+                                                    display_emitter=display_emitter)
                 if translated:
                     translations[lang] = translated
             except Exception as e:
@@ -288,7 +454,8 @@ class TencentTranslator:
         return translations
 
     def _translate_single(self, text: str, target_lang: str,
-                          max_new_tokens: int = None) -> str:
+                          max_new_tokens: int = None,
+                          display_emitter: '_TranslationEmitter' = None) -> str:
         """翻译到单个语言（使用HY-MT官方提示词格式）"""
         try:
             # HY-MT官方格式：将下面的文本翻译成{目标语言}，不要额外解释。{原文}
@@ -306,13 +473,25 @@ class TencentTranslator:
                 return_dict=True
             ).to(self.model.device)
 
-            # 生成翻译
+            # 流式上屏：句子完成即经 emitter 推送 seg_translation（后处理逐句
+            # 做在 emitter 内），句内部分文本灰色先行显示
+            streamer = None
+            if display_emitter is not None:
+                streamer = _SentenceStreamer(
+                    self.tokenizer,
+                    on_partial=display_emitter.on_partial,
+                    on_sentence=display_emitter.on_sentence,
+                    partial_interval=display_emitter.partial_interval,
+                    prompt_len=int(inputs['input_ids'].shape[-1]))
+
+            # 生成翻译（streamer 为 None 时与原行为完全一致）
             outputs = self.model.generate(
                 **inputs,
                 max_new_tokens=max_new_tokens or self.max_new_tokens,
                 do_sample=False,
                 pad_token_id=self.tokenizer.pad_token_id,
-                eos_token_id=self.tokenizer.eos_token_id
+                eos_token_id=self.tokenizer.eos_token_id,
+                streamer=streamer,
             )
 
             # 只解码新生成的部分，避免提示词回显污染结果

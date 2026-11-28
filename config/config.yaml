@@ -73,6 +73,9 @@ translation:
   # 合并成一批一次生成（无积压时不等待、零额外延迟）
   batch_max_items: 6          # 单批最多合并的小句数（输出上限随之放大）
   batch_max_new_tokens: 512   # 单批生成 token 上限（防单批过长拖慢节奏）
+  # 流式译文上屏：生成过程中句子一旦完成立即上屏（未完成部分灰色先行显示），
+  # 感知延迟从整批生成结束提前到首句完成时刻；false 则等整批生成完一次性追加
+  streaming_display: true
   target_languages:      # 目标翻译语言（源语言跟随 whisper.language，当前 ja；可在字幕浮窗右键"设置"中修改）
     - "zh"  # 中文（每个语种=一次生成调用，只留需要的语种翻译最快）
 

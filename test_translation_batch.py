@@ -64,7 +64,7 @@ def test_translate_batch_seg_mode():
     tr = _make_translator()
     calls = []
 
-    def fake_translate(text, langs, max_new_tokens=None):
+    def fake_translate(text, langs, max_new_tokens=None, **kwargs):
         calls.append((text, langs, max_new_tokens))
         return {lang: f'T({text[:10]})' for lang in langs}
 

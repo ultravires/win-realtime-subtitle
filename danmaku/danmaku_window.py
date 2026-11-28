@@ -87,6 +87,8 @@ class DanmakuWindow(QWidget):
         etype = danmaku_data.get('type')
         if etype == 'seg_partial':
             return []  # 未稳定文本不进弹幕：弹幕飘出后不可替换，只放稳定分段
+        if etype == 'seg_translation_partial':
+            return []  # 流式部分译文同理不进弹幕，只放句完成的 seg_translation
         if etype == 'seg_original':
             t = str(danmaku_data.get('text') or '').strip()
             return [t] if t else []
