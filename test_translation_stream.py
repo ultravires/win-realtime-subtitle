@@ -308,15 +308,15 @@ def test_subtitle_window_partial_translation():
     w.add_subtitle({'type': 'seg_translation', 'translations': {'zh': '你好。'}})
     markup2 = w.translation_label.text()
     assert PENDING_COLOR not in markup2 and '你好。' in markup2, markup2
-    assert w._trans_partial_text == ''
+    assert w._trans_partial == {}
 
     # 上一分段句末 → 下一分段到来时清屏，流式部分译文一并清除
     w.add_subtitle({'type': 'seg_original', 'text': 'さようなら', 'sentence_end': True})
     w.add_subtitle({'type': 'seg_translation_partial', 'translations': {'zh': '再见'}})
-    assert w._trans_partial_text == '再见'
+    assert w._trans_partial == {'zh': '再见'}
     w.add_subtitle({'type': 'seg_original', 'text': 'また', 'sentence_end': False})
-    assert w._trans_partial_text == ''
-    assert w._orig_parts == ['また'] and w._trans_parts == []
+    assert w._trans_partial == {}
+    assert w._orig_parts == ['また'] and w._trans_parts == {}
     print("[通过] 浮窗部分译文渲染与换句清理")
 
 
