@@ -63,6 +63,14 @@ class WhisperTranscriber:
         self._last_chunk_ts: Optional[float] = None
         self._last_text = ""  # 跨窗口去重
 
+        # 可观测性统计：定位"说了话却长时间没字幕"——区分没人说话 / 音量预筛
+        # 拦截 / Silero VAD 拦截 / 识别为空 / 重复过滤，按周期归零重报
+        self._stats = {'chunks': 0, 'below_volume': 0, 'vad_rejected': 0,
+                       'window_short': 0, 'flushed': 0, 'asr_empty': 0,
+                       'asr_short': 0, 'asr_dup': 0, 'emitted': 0}
+        self._stats_ts = time.time()
+        self.stats_interval = 30.0
+
         # 原文直通显示队列：窗口转写完成立即推送原文给显示端（不等翻译），
         # main.py 注入 translation_queue。推送失败时条目带 seg=False 兜底走合并通道
         self._display_queue = None
@@ -154,6 +162,8 @@ class WhisperTranscriber:
     def _transcribe_loop(self, audio_queue: queue.Queue, text_queue: queue.Queue):
         """转写主循环：小块音频 → 语音窗口 → 条件触发转写"""
         while self.running:
+            if time.time() - self._stats_ts >= self.stats_interval:
+                self._log_stats_delta(time.time())
             try:
                 audio_item = audio_queue.get(timeout=0.1)
             except queue.Empty:
@@ -191,10 +201,15 @@ class WhisperTranscriber:
 
         # 自行计算音量（不依赖捕获端的 silent 标记，块粒度一致）；
         # 音量达标再由 VAD 确认是否真为语音，噪声/背景乐按静音处理
+        self._stats['chunks'] += 1
         peak = float(np.max(np.abs(audio_np * 32768.0)))
         is_speech = peak > self.volume_threshold
-        if is_speech and self.vad is not None and self.vad.available:
+        if not is_speech:
+            self._stats['below_volume'] += 1
+        elif self.vad is not None and self.vad.available:
             is_speech = self.vad.is_speech(audio_np)
+            if not is_speech:
+                self._stats['vad_rejected'] += 1
 
         if self._window_start_ts is None:
             self._window_start_ts = timestamp
@@ -276,16 +291,19 @@ class WhisperTranscriber:
         audio_np = np.concatenate([a for a, _ in window])
         duration = len(audio_np) / 16000.0
         if duration < self.min_audio_sec:
+            self._stats['window_short'] += 1
             return
 
         t0 = time.time()
         text = self._transcribe_audio(audio_np)
         infer_ms = (time.time() - t0) * 1000
+        self._stats['flushed'] += 1
 
         if text and text != self._last_text:
             clean_text = sanitize_text(text)
             if len(clean_text) > 1:
                 self._last_text = clean_text
+                self._stats['emitted'] += 1
                 logger.info(f"转写结果 ({duration:.1f}s 音频, {infer_ms:.0f}ms): {clean_text}")
                 # 原文直通显示：窗口转写完成即上屏，不等翻译。句末按结尾标点
                 # 判定（显示端据此换句）。推送失败时条目带 seg=False，翻译结果
@@ -310,8 +328,37 @@ class WhisperTranscriber:
                         logger.warning("文本队列已满，已丢弃最旧字幕以保住最新结果")
                     except Exception:
                         logger.warning("文本队列已满，丢弃结果")
+            else:
+                # 清洗后只剩 1 个字符（音乐段的音符/符号幻觉居多）：丢弃但计入统计
+                self._stats['asr_short'] += 1
         elif text == self._last_text and text:
+            self._stats['asr_dup'] += 1
             logger.debug(f"跨窗口重复结果已过滤: {text}")
+        else:
+            # 识别为空（窗口内多为音乐/噪声，被 faster-whisper 内部 VAD 滤掉或
+            # 解码为空）：此前是静默路径，"空白期"的主要嫌疑之一，计入统计
+            self._stats['asr_empty'] += 1
+
+    def _log_stats_delta(self, now: float):
+        """周期性输出转写管线统计并归零（转写线程内调用）。
+
+        空白期（人物说了话却没字幕）看这一行就能定位：
+        - below_volume 大 → 音量预筛拦截（说话声太轻，可调低 audio.volume_threshold）
+        - vad_rejected 大 → Silero 判非语音（背景乐/音效压过人声，可调低 vad.threshold）
+        - flushed 高而 emitted 低 → 识别端空结果/过短/重复过滤
+        """
+        s = self._stats
+        self._stats_ts = now
+        if not any(s.values()):
+            return  # 该周期完全无音频到达（如持续静音断供期），不刷屏
+        logger.info(
+            f"转写统计（{self.stats_interval:.0f}s）: 音频块 {s['chunks']}"
+            f"（低于音量 {s['below_volume']}，VAD 拦截 {s['vad_rejected']}）｜"
+            f"送模型窗口 {s['flushed']}（窗口过短 {s['window_short']}，空结果 "
+            f"{s['asr_empty']}，过短文本 {s['asr_short']}，重复过滤 {s['asr_dup']}）｜"
+            f"上屏 {s['emitted']}")
+        for k in s:
+            s[k] = 0
 
     def _push_original_event(self, text: str, sentence_end: bool) -> bool:
         """把刚转写完成的原文直推显示端（不等翻译），返回是否推送成功。
