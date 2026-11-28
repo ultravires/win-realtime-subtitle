@@ -13,21 +13,31 @@ audio:
   target_process: ""
   sample_rate: 16000  # 采样率 Hz（下游固定按 16kHz 处理）
   channels: 1         # 声道数（捕获端自动混合为单声道）
-  chunk_duration: 0.5   # 音频块时长（秒）—— 小块便于低延迟拼窗
-  buffer_size: 20     # 队列缓冲大小（从10增加到30）
+  chunk_duration: 0.15  # 音频块时长（秒）—— 越小块，部分结果刷新与上屏延迟的粒度越细
+  buffer_size: 40     # 队列缓冲块数（40×0.15s=6s 容量，吸收解码抖动）
   volume_threshold: 30  # 音量阈值，低于此值视为静音
-  max_consecutive_silence: 5  # 最大连续静音块数
+  # 连续静音块数上限：超过后静音块不再入队省容量。必须保证
+  # max_consecutive_silence × chunk_duration ≥ 2×rule1_min_trailing_silence——
+  # 流式端点靠连续静音收句，静音断供会导致句尾永远无法收口（20×0.15=3s ≥ 2×1.0s）
+  max_consecutive_silence: 20
   adaptive_buffer: true  # 是否启用自适应缓冲区
   
 # 语音识别配置
 whisper:
-  backend: "sherpa-stream"  # faster-whisper（离线窗口式）/ sherpa-stream（真流式，低延迟，默认推荐）
-  model_size: "medium"    # tiny/base/small/medium/large（仅 faster-whisper 生效）
-  language: "zh"          # 语言代码
+  # faster-whisper（离线窗口式，多语种）/ sherpa-stream（真流式，低延迟，仅中英双语）
+  # 识别日文必须用 faster-whisper——流式 zipformer 模型不含日文，硬喂会出乱码
+  backend: "faster-whisper"
+  # large-v3-turbo：日文精度接近 large-v3，解码器仅 4 层（medium 16 层），短窗口
+  # 推理更快。首次运行自动下载（Systran/faster-whisper-large-v3-turbo，约 1.6GB；
+  # 下载慢可用 HF_ENDPOINT=https://hf-mirror.com）
+  model_size: "large-v3-turbo"  # tiny/base/small/medium/large-v3-turbo/large-v3（仅 faster-whisper 生效）
+  language: "ja"          # 识别语言：ja = 日文（whisper 原生支持，输出自带标点）
   device: "cuda"          # cuda/cpu
-  compute_type: "int8_float16"  # int8_float16 省显存且快；CPU 用 int8
-  max_window_sec: 4.0     # 连续说话时单窗口最长秒数（延迟上限）
-  silence_flush_sec: 1.0  # 句尾静音多久触发转写（停顿后出字幕的延迟）
+  # 必须保持 int8_float16（约 0.9GB 显存）：fp16 的 turbo 占 1.6GB，叠加翻译模型
+  # fp16 ~14.8GB 会顶爆 16GB 显存、溢出共享内存拖慢 10 倍；CPU 用 int8
+  compute_type: "int8_float16"
+  max_window_sec: 3.0     # 连续说话时单窗口最长秒数（延迟上限；turbo 推理快，较 4.0 收紧）
+  silence_flush_sec: 0.8  # 句尾静音多久触发转写（停顿后出字幕的延迟；过小会把自然微停顿误判为句尾拆句）
   beam_size: 1            # 束搜索大小，设为1提高速度（仅 faster-whisper 生效）
 
 # 流式识别配置（backend: sherpa-stream 时生效）
@@ -40,7 +50,8 @@ streaming:
   num_threads: 2
   punctuation_model: "models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12"  # 空串则不加载
   early_emit_punctuation: true  # 断句符号稳定提前出字幕：按小句（第一个未提交的 ，。？！； 等符号前的内容）独立计时，stable 秒内未被修正即输出（需加载 punctuation_model）
-  early_emit_stable_sec: 1.0    # 小句保持稳定多少秒后提前输出；稳定即直推浮窗上屏，译文随后按小句追加
+  early_emit_stable_sec: 0.5    # 小句保持稳定多少秒后提前输出；稳定即直推浮窗上屏，译文随后按小句追加
+  partial_display: true         # 部分结果实时上屏（ghost text）：未稳定文本以灰色先行显示，稳定后转正；false 关闭（仅 sherpa-stream 后端生效）
 
 # 语音活动检测（Silero VAD）：识别前区分语音与噪声
 vad:
@@ -62,8 +73,8 @@ translation:
   # 合并成一批一次生成（无积压时不等待、零额外延迟）
   batch_max_items: 6          # 单批最多合并的小句数（输出上限随之放大）
   batch_max_new_tokens: 512   # 单批生成 token 上限（防单批过长拖慢节奏）
-  target_languages:      # 目标翻译语言（源语言为 zh，zh→zh 无意义已移除，翻译耗时减半；可在字幕浮窗右键"设置"中修改）
-    - "en"  # 英语
+  target_languages:      # 目标翻译语言（源语言跟随 whisper.language，当前 ja；可在字幕浮窗右键"设置"中修改）
+    - "zh"  # 中文（每个语种=一次生成调用，只留需要的语种翻译最快）
 
 # 弹幕展示配置（display_mode: danmaku 时生效）
 danmaku:

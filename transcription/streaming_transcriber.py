@@ -14,6 +14,12 @@ try:
 except ImportError:
     sherpa_onnx = None
 
+# 标点恢复节流：块时长 0.15s 时逐块重跑标点模型（对越来越长的 pending 文本，
+# 最多 ~6.7 次/秒）CPU 开销过大，按"距上次 ≥0.3s 或新增 ≥2 字符"节流。提前出
+# 字幕本就要等 stable 秒，节流带来的 ≤0.3s 标点滞后不影响感知延迟
+PUNCT_MIN_INTERVAL_SEC = 0.3
+PUNCT_MIN_NEW_CHARS = 2
+
 
 class StreamingTranscriber:
     """sherpa-onnx 流式语音转写器（真流式，逐块增量解码）
@@ -26,6 +32,8 @@ class StreamingTranscriber:
     - 断句符号稳定提前出字幕：按小句（第一个未提交的 ，。？！； 等符号前的
       内容）独立计时，stable 秒内未被修正即提前输出，不必等整句说完
     - 原文直通显示：分段稳定即推送显示端上屏，译文随后按小句追加
+    - 部分结果实时上屏（ghost text）：未稳定文本随解码即时以灰色显示，稳定后
+      转正，上屏延迟从"stable 秒+切块粒度"降到切块粒度级（partial_display 可关）
     - CPU 即可实时（RTF << 1），不占显存；可通过 provider 换 CUDA
     - 可选挂接标点恢复模型，字幕更自然
     """
@@ -59,6 +67,7 @@ class StreamingTranscriber:
         # 未被修正就先输出（不必等整句说完的静音端点）。依赖标点恢复模型
         self.early_emit_enabled = scfg.get('early_emit_punctuation', True)
         self.early_emit_stable_sec = float(scfg.get('early_emit_stable_sec', 1.0))
+        self.partial_display = bool(scfg.get('partial_display', True))
         self.break_puncts = '，。？！；,.?!;'
         self.final_puncts = '。？！.?!'  # 句末符号：显示端据此"换句"（清空追加缓冲区）
 
@@ -68,8 +77,10 @@ class StreamingTranscriber:
         self._committed_len = 0        # 已提前输出的原文前缀长度（字符数）
         self._pending_punct_key = ""   # 上一次标点恢复对应的原文
         self._pending_punctuated = ""  # 其恢复结果（含标点）
+        self._last_punct_ts = 0.0      # 上次成功跑标点的时刻（节流用）
         self._candidate = ""           # 当前等待稳定的候选句（含标点）
         self._candidate_since = 0.0    # 候选首次出现的时间
+        self._last_ghost = ""          # 上一次推送的未稳定文本（seg_partial 去重）
 
         self.recognizer = None
         self.running = False
@@ -245,6 +256,11 @@ class StreamingTranscriber:
             except Exception as e:
                 logger.warning(f"提前出字幕检测失败: {e}")
 
+        # 部分结果实时上屏（ghost text）：未稳定文本随解码即时显示，比等
+        # stable 秒的提前出字幕更快一步；稳定后由 seg_original 转正替换
+        if self.partial_display and self._stream_started and self._display_queue is not None:
+            self._push_partial_event(partial[self._committed_len:])
+
         # 端点触发 → 产出该句剩余部分并复位流（已提前输出的前缀不再重复）
         if self.recognizer.is_endpoint(self._stream):
             self._flush_endpoint(partial, timestamp, text_queue)
@@ -287,6 +303,8 @@ class StreamingTranscriber:
         self._candidate = ""
         self._pending_punct_key = ""
         self._pending_punctuated = ""
+        self._last_punct_ts = 0.0
+        self._last_ghost = ""
 
     def _maybe_early_emit(self, partial: str, timestamp: float, text_queue: queue.Queue):
         """断句符号稳定检测 → 提前出字幕（按小句逐个提交）。
@@ -304,13 +322,21 @@ class StreamingTranscriber:
         if not pending_raw:
             return
 
-        # 原文有变化才重跑标点恢复（0.5s 块节奏下每块最多一次，控制 CPU 开销）
+        # 原文有变化才重跑标点恢复；再按"时间间隔/新增字数"节流——0.15s 块节奏
+        # 下多数重跑只新增 0~1 字，逐块全量重跑 CPU 划不来（见 PUNCT_* 常量说明）
         if pending_raw != self._pending_punct_key:
-            try:
-                self._pending_punctuated = self.punct.add_punctuation(pending_raw)
-            except Exception as e:
-                logger.warning(f"标点恢复失败（本轮跳过提前出字幕）: {e}")
-            self._pending_punct_key = pending_raw
+            due = (time.time() - self._last_punct_ts >= PUNCT_MIN_INTERVAL_SEC
+                   or len(pending_raw) >= len(self._pending_punct_key) + PUNCT_MIN_NEW_CHARS)
+            if due:
+                try:
+                    self._pending_punctuated = self.punct.add_punctuation(pending_raw)
+                    self._pending_punct_key = pending_raw
+                    self._last_punct_ts = time.time()
+                except Exception as e:
+                    # 失败不记 key/时刻：下一块原文未变也会尽快重试，且 ghost 不会复用失败前的旧结果
+                    self._pending_punct_key = ""
+                    self._pending_punctuated = ""
+                    logger.warning(f"标点恢复失败（本轮跳过提前出字幕）: {e}")
 
         punctuated = self._pending_punctuated
         first_idx = -1
@@ -419,6 +445,25 @@ class StreamingTranscriber:
         except queue.Full:
             logger.warning("显示通道拥塞，本分段原文改由翻译结果携带兜底")
             return False
+
+    def _push_partial_event(self, text: str):
+        """把未稳定的部分结果推给显示端（seg_partial 事件，灰色临时显示）。
+
+        - 内容未变不重推：按文本变化节流，每块最多一个事件
+        - 标点恢复已覆盖当前文本时复用其结果（key 匹配意味着该次标点成功），
+          ghost 与稳定后的观感一致
+        - 队列拥塞直接丢弃：ghost 属临时显示，绝不挤占正式字幕通道
+        """
+        if text == self._last_ghost:
+            return
+        self._last_ghost = text
+        if self.punct is not None and self._pending_punct_key == text:
+            text = self._pending_punctuated or text
+        event = {'type': 'seg_partial', 'text': text, 'timestamp': time.time()}
+        try:
+            self._display_queue.put(event, timeout=0.05)
+        except queue.Full:
+            pass
 
     def _convert_audio_data(self, audio_data: bytes) -> Optional[np.ndarray]:
         try:

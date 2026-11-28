@@ -85,6 +85,8 @@ class DanmakuWindow(QWidget):
     def danmaku_texts(self, danmaku_data: dict) -> list:
         """事件 → 弹幕文本列表（空列表表示无可显示内容）"""
         etype = danmaku_data.get('type')
+        if etype == 'seg_partial':
+            return []  # 未稳定文本不进弹幕：弹幕飘出后不可替换，只放稳定分段
         if etype == 'seg_original':
             t = str(danmaku_data.get('text') or '').strip()
             return [t] if t else []

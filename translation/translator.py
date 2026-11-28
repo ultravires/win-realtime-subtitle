@@ -28,6 +28,7 @@ class TencentTranslator:
         
         # 语言映射表
         self.language_names = {
+            'zh': '中文',
             'en': '英语',
             'ja': '日语',
             'ko': '韩语',

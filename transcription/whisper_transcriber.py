@@ -19,12 +19,14 @@ class WhisperTranscriber:
     """基于 faster-whisper 的语音转写器 - 低延迟窗口版本
 
     低延迟策略（替代旧的 2s 固定分块 + 3 块批量缓冲）：
-    - 音频以小块（默认 0.5s）进入，按音量检测拼成"语音窗口"
+    - 音频以小块（audio.chunk_duration）进入，按音量检测拼成"语音窗口"
     - 触发转写的条件（满足其一即转写并清空窗口）：
       1. 句尾静音达到 silence_flush_sec（说话人停顿 → 尽快出字幕）
       2. 窗口时长达到 max_window_sec（连续说话时限制延迟上限）
       3. 长时间没有新音频到达（捕获端在持续静音时会停止推数据）
     - 达到 max_window_sec 时优先切在窗口内最近的静音点，避免切断词语
+    - 原文直通显示：窗口转写完成即推送显示端上屏（seg_original 事件，不等
+      翻译），译文随后由翻译线程以 seg_translation 事件追加；句末按结尾标点判定
     """
 
     def __init__(self, config: dict):
@@ -51,12 +53,19 @@ class WhisperTranscriber:
         self.running = False
         self.transcribe_thread: Optional[threading.Thread] = None
 
-        # 语音窗口状态
-        self._window: list[np.ndarray] = []
+        self.final_puncts = '。？！.?!'  # 句末符号：显示端据此"换句"（清空追加缓冲区）
+
+        # 语音窗口状态：块缓存为 (audio, peak) 元组，峰值在入窗时算好一次，
+        # 静音切分/语音样本统计不再对全窗反复重算 np.max
+        self._window: list = []
         self._window_samples = 0
         self._window_start_ts: Optional[float] = None
         self._last_chunk_ts: Optional[float] = None
         self._last_text = ""  # 跨窗口去重
+
+        # 原文直通显示队列：窗口转写完成立即推送原文给显示端（不等翻译），
+        # main.py 注入 translation_queue。推送失败时条目带 seg=False 兜底走合并通道
+        self._display_queue = None
 
         # 如果没有GPU，强制使用CPU
         if self.device == "cuda" and not self._cuda_available():
@@ -106,8 +115,14 @@ class WhisperTranscriber:
 
     # ------------------------------------------------------------------ 服务生命周期
 
-    def start_transcription(self, audio_queue: queue.Queue, text_queue: queue.Queue):
-        """开始转写服务"""
+    def start_transcription(self, audio_queue: queue.Queue, text_queue: queue.Queue,
+                            display_queue: queue.Queue = None):
+        """开始转写服务（display_queue 与 StreamingTranscriber 接口一致）。
+
+        display_queue：原文直通显示通道（main.py 传入 translation_queue）。每个
+        转写窗口完成后立即推送 {'type': 'seg_original', ...} 事件，显示端立即
+        追加原文，不必等翻译；译文随后由翻译线程以 seg_translation 事件追加。
+        """
         if self.running:
             logger.warning("转写服务已在运行")
             return
@@ -115,6 +130,7 @@ class WhisperTranscriber:
         if self.model is None:
             self.load_model()
 
+        self._display_queue = display_queue
         self._reset_window()
         self.running = True
         self.transcribe_thread = threading.Thread(
@@ -184,12 +200,12 @@ class WhisperTranscriber:
             self._window_start_ts = timestamp
 
         if is_speech:
-            self._window.append(audio_np)
+            self._window.append((audio_np, peak))
             self._window_samples += len(audio_np)
         else:
             if self._window:
                 # 句中停顿保留在窗口里（自然语流），并累计静音时长
-                self._window.append(audio_np)
+                self._window.append((audio_np, peak))
                 self._window_samples += len(audio_np)
                 window_sec = self._window_samples / 16000.0
                 if window_sec >= self.max_window_sec:
@@ -209,9 +225,9 @@ class WhisperTranscriber:
     # ------------------------------------------------------------------ 窗口与转写
 
     def _speech_samples(self) -> int:
-        """窗口内语音样本数（非静音块）"""
-        return sum(len(a) for a in self._window
-                   if float(np.max(np.abs(a * 32768.0))) > self.volume_threshold)
+        """窗口内语音样本数（非静音块；峰值已在入窗时缓存）"""
+        return sum(len(a) for a, peak in self._window
+                   if peak > self.volume_threshold)
 
     def _reset_window(self):
         self._window = []
@@ -232,11 +248,11 @@ class WhisperTranscriber:
             if cut_idx is not None and cut_idx > 0:
                 head = window[:cut_idx]
                 tail = window[cut_idx:]
-                head_samples = sum(len(a) for a in head)
+                head_samples = sum(len(a) for a, _ in head)
                 if head_samples / 16000.0 >= self.min_audio_sec:
                     self._emit_transcription(head, window_start, text_queue)
                 self._window = tail
-                self._window_samples = sum(len(a) for a in tail)
+                self._window_samples = sum(len(a) for a, _ in tail)
                 return  # 尾部留给下一轮继续积累
             # 没有可用静音点，整窗转写
             self._emit_transcription(window, window_start, text_queue)
@@ -246,18 +262,18 @@ class WhisperTranscriber:
         self._emit_transcription(window, window_start, text_queue)
         self._reset_window()
 
-    def _last_silence_boundary(self, window: list[np.ndarray]) -> Optional[int]:
-        """返回最后一个静音块的起始下标（作为切分点）"""
+    def _last_silence_boundary(self, window: list) -> Optional[int]:
+        """返回最后一个静音块的起始下标（作为切分点；峰值已在入窗时缓存）"""
         boundary = None
-        for i, a in enumerate(window):
-            if float(np.max(np.abs(a * 32768.0))) <= self.volume_threshold:
+        for i, (_, peak) in enumerate(window):
+            if peak <= self.volume_threshold:
                 boundary = i
         return boundary
 
-    def _emit_transcription(self, window: list[np.ndarray], window_start: Optional[float],
+    def _emit_transcription(self, window: list, window_start: Optional[float],
                             text_queue: queue.Queue):
-        """转写窗口并投递结果"""
-        audio_np = np.concatenate(window)
+        """转写窗口并投递结果（window 为 (audio, peak) 元组列表）"""
+        audio_np = np.concatenate([a for a, _ in window])
         duration = len(audio_np) / 16000.0
         if duration < self.min_audio_sec:
             return
@@ -271,11 +287,18 @@ class WhisperTranscriber:
             if len(clean_text) > 1:
                 self._last_text = clean_text
                 logger.info(f"转写结果 ({duration:.1f}s 音频, {infer_ms:.0f}ms): {clean_text}")
+                # 原文直通显示：窗口转写完成即上屏，不等翻译。句末按结尾标点
+                # 判定（显示端据此换句）。推送失败时条目带 seg=False，翻译结果
+                # 将携带原文兜底显示（保证原文不丢）
+                sentence_end = clean_text[-1] in self.final_puncts
+                seg_pushed = self._push_original_event(clean_text, sentence_end)
                 item = {
                     'text': clean_text,
                     'timestamp': time.time(),
                     'window_sec': duration,
                     'first_timestamp': window_start if window_start is not None else time.time(),
+                    'seg': seg_pushed,
+                    'sentence_end': sentence_end,
                 }
                 try:
                     text_queue.put(item, timeout=0.5)
@@ -289,6 +312,27 @@ class WhisperTranscriber:
                         logger.warning("文本队列已满，丢弃结果")
         elif text == self._last_text and text:
             logger.debug(f"跨窗口重复结果已过滤: {text}")
+
+    def _push_original_event(self, text: str, sentence_end: bool) -> bool:
+        """把刚转写完成的原文直推显示端（不等翻译），返回是否推送成功。
+
+        与 StreamingTranscriber._push_original_event 语义一致：显示端把该文本
+        追加进当前句，sentence_end 置位后下一分段到来时清屏换句。
+        """
+        if self._display_queue is None:
+            return False
+        event = {
+            'type': 'seg_original',
+            'text': text,
+            'sentence_end': sentence_end,
+            'timestamp': time.time(),
+        }
+        try:
+            self._display_queue.put(event, timeout=0.2)
+            return True
+        except queue.Full:
+            logger.warning("显示通道拥塞，本窗口原文改由翻译结果携带兜底")
+            return False
 
     def _convert_audio_data(self, audio_data: bytes) -> Optional[np.ndarray]:
         """s16le PCM → float32 [-1, 1]"""
@@ -307,6 +351,7 @@ class WhisperTranscriber:
                 task='transcribe',
                 beam_size=self.beam_size,
                 vad_filter=True,               # 过滤窗口内残留静音
+                without_timestamps=True,       # 跳过时间戳 token，短窗口解码更快
                 condition_on_previous_text=False,  # 防止短窗口间的幻觉/复读
             )
             return "".join(seg.text for seg in segments).strip()

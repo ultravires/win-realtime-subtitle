@@ -195,20 +195,14 @@ class RealtimeSubtitleSystem:
             # 启动音频捕获
             self.audio_capturer.start_capture()
 
-            # 启动语音转写：流式后端额外接 display_queue（translation_queue 兼作
-            # 显示通道），分段原文稳定即直推浮窗上屏，不等翻译
-            backend = self.config['whisper'].get('backend', 'faster-whisper')
-            if backend == 'sherpa-stream':
-                self.whisper_transcriber.start_transcription(
-                    self.audio_capturer.audio_queue,
-                    self.text_queue,
-                    display_queue=self.translation_queue
-                )
-            else:
-                self.whisper_transcriber.start_transcription(
-                    self.audio_capturer.audio_queue,
-                    self.text_queue
-                )
+            # 启动语音转写：translation_queue 兼作显示通道（display_queue），
+            # 分段原文就绪即直推浮窗上屏，不等翻译。两种后端都支持：流式后端按
+            # 小句/静音端点分段；faster-whisper 按转写窗口分段（句末按结尾标点判定）
+            self.whisper_transcriber.start_transcription(
+                self.audio_capturer.audio_queue,
+                self.text_queue,
+                display_queue=self.translation_queue
+            )
 
             # 运行标志必须在启动任何 worker 线程之前置位：
             # 所有消费线程都是 while self.running 循环，不置位会导致线程
@@ -331,7 +325,10 @@ class RealtimeSubtitleSystem:
                 try:
                     if isinstance(result, dict):
                         etype = result.get('type')
-                        if etype == 'seg_original':
+                        if etype == 'seg_partial':
+                            # 未稳定的部分结果（ghost text）：控制台不打印（避免刷屏）
+                            continue
+                        elif etype == 'seg_original':
                             # 分段原文直通事件：立即显示（不等翻译）
                             line = str(result.get('text') or '')
                         elif etype == 'seg_translation':

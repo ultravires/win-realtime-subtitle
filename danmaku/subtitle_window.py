@@ -1,3 +1,4 @@
+import html
 import queue
 import sys
 from typing import Optional
@@ -8,6 +9,9 @@ from loguru import logger
 
 # 单区域最大显示字符数：超长文本保留末尾（最新的内容），避免浮窗无限增高
 MAX_TEXT_LEN = 300
+
+# 未稳定部分结果（ghost text）的显示色：灰色，与已稳定的原文区分
+PENDING_COLOR = "#9e9e9e"
 
 # 浮窗布局参数（px）
 PAD_X = 24      # 左右内边距
@@ -38,6 +42,7 @@ class SubtitleWindow(QWidget):
         self._orig_parts: list = []
         self._trans_parts: list = []
         self._sentence_ended = False  # 上一分段是否句末；下一分段到来时清屏换句
+        self._pending_text = ""  # 未稳定的部分结果（seg_partial，灰色临时显示）
         # 右键菜单回调（由 SubtitleManager 注入）：设置对话框 / 退出请求
         self._settings_opener = None
         self._quit_requester = None
@@ -84,6 +89,8 @@ class SubtitleWindow(QWidget):
         self.original_label = QLabel("等待语音输入…")
         self.original_label.setWordWrap(True)
         self.original_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # 富文本格式：ghost text 用灰色 span 标记区分未稳定部分（内容已 HTML 转义）
+        self.original_label.setTextFormat(Qt.TextFormat.RichText)
         self.original_label.setStyleSheet(
             f'color: {cfg.get("original_color", "white")};'
             'font-family: "Microsoft YaHei", "微软雅黑", Arial, sans-serif;'
@@ -135,7 +142,9 @@ class SubtitleWindow(QWidget):
     def add_subtitle(self, data: dict):
         """处理字幕事件（必须在 Qt 线程内调用，经定时器驱动）。
 
-        三种事件：
+        四种事件：
+        - seg_partial：未稳定的部分结果（ghost text）→ 灰色临时显示，稳定后被
+          seg_original 转正；只更新 pending，不影响句末状态
         - seg_original：转写端刚稳定的原文小句 → 追加到原文行立即显示（不等翻译）；
           句末标记（sentence_end）在追加后置位，下一小句到来时清屏换句
         - seg_translation：该小句译文就绪 → 追加进译文缓冲区（每个语言一条）
@@ -143,8 +152,12 @@ class SubtitleWindow(QWidget):
         """
         try:
             etype = data.get('type')
-            if etype == 'seg_original':
+            if etype == 'seg_partial':
+                self._pending_text = str(data.get('text') or '').strip()
+            elif etype == 'seg_original':
                 text = str(data.get('text') or '').strip()
+                # 已稳定小句上屏：ghost 随之转正/清除（无论本段是否为空文本）
+                self._pending_text = ""
                 if self._sentence_ended:
                     self._reset_buffers()
                 if text:
@@ -156,6 +169,7 @@ class SubtitleWindow(QWidget):
             else:
                 original = str(data.get('original', '') or '')
                 translations = data.get('translations', {}) or {}
+                self._pending_text = ""  # 整句路径无 ghost
                 if self._sentence_ended:
                     self._reset_buffers()
                 if original:
@@ -189,23 +203,32 @@ class SubtitleWindow(QWidget):
         return parts
 
     def _render(self):
-        """把追加缓冲区渲染到浮窗（缓冲区超长时丢弃最旧的小句）"""
+        """把追加缓冲区渲染到浮窗（缓冲区超长时丢弃最旧的小句）。
+
+        原文行 = 已稳定小句 + 未稳定部分结果（灰色）。内容与上次相比全部为空
+        且窗口未显示时跳过重排；全部清空但窗口已显示时仍渲染一次——否则上一
+        帧的 ghost/字幕会残留在屏上。
+        """
         self._trim_parts(self._orig_parts, MAX_TEXT_LEN)
         self._trim_parts(self._trans_parts, MAX_TEXT_LEN)
 
-        original_display = self._clip("".join(self._orig_parts))
+        committed_display = self._clip("".join(self._orig_parts))
+        pending_display = self._pending_text.strip()
         translation_display = self._clip("\n".join(self._trans_parts))
 
-        if not original_display and not translation_display:
+        if (not committed_display and not pending_display
+                and not translation_display and not self.isVisible()):
             return
 
-        self.original_label.setText(original_display)
+        self.original_label.setText(
+            self._original_markup(committed_display, pending_display))
         self.translation_label.setText(translation_display)
-        self._current_text = f"{original_display}|{translation_display}"
+        self._current_text = f"{committed_display}|{pending_display}|{translation_display}"
         self._update_geometry()
         if not self.isVisible():
             self.show()
-        logger.debug(f"更新字幕: {original_display[:50]}")
+        shown = (committed_display + " " + pending_display).strip()
+        logger.debug(f"更新字幕: {shown[:50]}")
 
     @staticmethod
     def _trim_parts(parts: list, max_len: int):
@@ -221,6 +244,19 @@ class SubtitleWindow(QWidget):
         if len(text) > MAX_TEXT_LEN:
             return "…" + text[-MAX_TEXT_LEN:]
         return text
+
+    @staticmethod
+    def _original_markup(committed: str, pending: str) -> str:
+        """原文行 → QLabel 富文本：未稳定部分以灰色附加在已稳定原文后。
+
+        两段文本均经 html.escape（识别文本理论上可能含 <>& 等字符，标签按
+        RichText 解析时必须转义，避免被当作 HTML 吞掉）。
+        """
+        committed_h = html.escape(committed)
+        if not pending:
+            return committed_h
+        dim = f'<span style="color: {PENDING_COLOR};">{html.escape(pending)}</span>'
+        return f"{committed_h} {dim}" if committed_h else dim
 
     def _update_geometry(self):
         """内容变化后按固定宽度重算窗口高度；未拖动时保持屏幕底部居中停靠"""
@@ -305,6 +341,7 @@ class SubtitleWindow(QWidget):
         self._current_text = ""
         self._reset_buffers()
         self._sentence_ended = False
+        self._pending_text = ""
         logger.info("已清空字幕浮窗内容")
 
 
