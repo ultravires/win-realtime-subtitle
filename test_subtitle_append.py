@@ -10,6 +10,7 @@
 5. 缓冲区超长 → 丢弃最旧小句，保住最新内容
 """
 
+import html
 import os
 import queue
 
@@ -58,7 +59,8 @@ def main():
         f"句内小句被清屏: {w.original_label.text()!r}"
     w.add_subtitle({'type': 'seg_translation',
                     'translations': {'en': "It's great to play football with friends."}})
-    trans = w.translation_label.text()
+    # QLabel 是富文本：比对前先 html.unescape（撇号等会被转义成 &#x27; 实体）
+    trans = html.unescape(w.translation_label.text())
     assert 'The weather is really nice,' in trans and "It's great to play football" in trans, \
         f"先到的译文被覆盖: {trans!r}"
     logger.info("场景3通过: 句内追加且译文缓冲区保留全部小句译文")
