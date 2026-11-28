@@ -3,6 +3,7 @@ import threading
 import queue
 import time
 import json
+import os
 import subprocess
 import urllib.request
 from typing import Dict, List, Optional
@@ -196,8 +197,16 @@ class _LlamaCppServer:
         if self.health():
             logger.info(f"llama-server 已在 {self.host}:{self.port} 运行，直接复用")
             return
-        cmd = [self.server_exe,
-               '-m', self.model_path,
+        # 相对路径（config 相对 cwd/exe 目录）解析为绝对路径：Windows CreateProcess
+        # 对带 / 的相对路径报 WinError 2，且校验存在给出可读错误
+        exe = os.path.abspath(self.server_exe)
+        model = os.path.abspath(self.model_path)
+        if not os.path.isfile(exe):
+            raise RuntimeError(f"llama-server 不存在: {exe}（检查 translation.llama_cpp.server）")
+        if not os.path.isfile(model):
+            raise RuntimeError(f"GGUF 模型不存在: {model}（检查 translation.llama_cpp.model）")
+        cmd = [exe,
+               '-m', model,
                '--host', self.host, '--port', str(self.port),
                '--ctx-size', str(self.ctx_size),
                '-ngl', str(self.ngl),
@@ -209,7 +218,7 @@ class _LlamaCppServer:
                 cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except Exception as e:
-            raise RuntimeError(f"启动 llama-server 失败（检查 llama_server 路径）: {e}")
+            raise RuntimeError(f"启动 llama-server 失败: {e}")
         self.owns_server = True
         deadline = time.time() + self.HEALTH_TIMEOUT_SEC
         while time.time() < deadline:

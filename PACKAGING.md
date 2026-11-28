@@ -41,13 +41,19 @@ RealtimeSubtitle/
 └── models/                       # 手动放置（体积大，不随包分发）
     ├── silero_vad.onnx                                   # VAD（2MB）
     ├── sherpa-onnx-streaming-zipformer-bilingual-.../    # 流式识别（~487MB）
-    └── sherpa-onnx-punct-ct-transformer-.../             # 标点恢复（~294MB）
+    ├── sherpa-onnx-punct-ct-transformer-.../             # 标点恢复（~294MB）
+    ├── HY-MT1.5-7B-Q4_K_M.gguf                           # 翻译 GGUF（~4.4GB）
+    └── llama-cpp-bin/                                    # llama-server 最小文件集（~790MB）
 ```
 
 - **模型目录**：整个 `models/` 从源码目录复制到 exe 旁（流式识别按 config
   `streaming.model_dir` 等相对路径解析，程序启动时工作目录切到 exe 所在目录）
-- **翻译模型**：走 HuggingFace 缓存（`~/.cache/huggingface`，HY-MT-7B fp16 约
-  15GB）。目标机器无缓存时首次运行会自动下载，或直接复制源机器的 hub 缓存
+- **翻译模型**：默认后端 `llama-cpp`——GGUF 量化模型由 llama-server 子进程加载
+  （`translation.llama_cpp` 配置节；约 0.1s/句，对比 transformers fp16 1.9s/句；
+  显存 ~4.6GB）。`llama-cpp-bin/` 为 llama.cpp 官方 CUDA 构建的最小文件集
+  （llama-server.exe + ggml/cublas/cudart DLL），llama.cpp 需要 ≥CUDA 12.8
+  驱动才支持 50 系显卡。`translation.backend` 改回 `transformers` 则走
+  HuggingFace 缓存（`~/.cache/huggingface`，HY-MT fp16 约 15GB，慢但零外部依赖）
 - **配置**：`config/config.yaml` 缺失时自动从程序包释放默认配置
 
 ## 运行与验证

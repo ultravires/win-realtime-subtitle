@@ -70,7 +70,8 @@ translation:
   backend: "llama-cpp"
   # llama-cpp 后端参数（backend: transformers 时忽略）
   llama_cpp:
-    server: "E:/Workspaces/llamacpp-work/llama-bin/llama-server.exe"  # llama.cpp 官方 CUDA 构建（≥CUDA 12.8 才支持 50 系显卡）
+    # 最小文件集（exe+DLL 约 790MB）在 models/llama-cpp-bin/，与 GGUF 一起随 models/ 分发
+    server: "models/llama-cpp-bin/llama-server.exe"  # llama.cpp 官方 CUDA 构建（≥CUDA 12.8 才支持 50 系显卡）
     model: "models/HY-MT1.5-7B-Q4_K_M.gguf"  # 由 HF safetensors 经 convert_hf_to_gguf.py + Q4_K_M 量化生成
     host: "127.0.0.1"
     port: 8123     # 端口已被占用且健康时直接复用现有服务，不会二次拉起
